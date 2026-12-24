@@ -1,0 +1,96 @@
+# Containerised local stack. Not exercised on the development VM (no nested
+# virtualisation there); the native scripts in scripts/ are the tested path.
+#
+#   docker compose up -d --build
+#   docker compose exec ollama ollama pull qwen2.5:7b      # first time only
+#   open http://localhost:8501 and http://localhost:16686
+
+x-app: &app
+  build: .
+  image: healthcare-agent-poc:local
+  env_file:
+    - path: .env
+      required: false
+  environment: &app-env
+    DATABASE_URL: sqlite:////app/data/healthcare.db
+    KEYS_DIR: /app/data/keys
+    DOCTOR_API_URL: http://doctor-api:8001
+    PATIENT_API_URL: http://patient-api:8002
+    GOVERNANCE_API_URL: http://security-agent:8003
+    IDENTITY_API_URL: http://identity-api:8004
+    JAEGER_QUERY_URL: http://jaeger:16686
+    OLLAMA_BASE_URL: http://ollama:11434
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+    JAEGER_UI_URL: http://localhost:16686
+  volumes:
+    - appdata:/app/data
+  restart: unless-stopped
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "16686:16686"   # UI
+      - "4318:4318"     # OTLP/HTTP
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama:/root/.ollama
+    restart: unless-stopped
+
+  seed:
+    <<: *app
+    command: ["python", "-m", "database.seed_data", "--keep"]
+    restart: "no"
+
+  doctor-api:
+    <<: *app
+    command: ["python", "-m", "uvicorn", "services.doctor_api.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports: ["8001:8001"]
+    depends_on:
+      seed: { condition: service_completed_successfully }
+      jaeger: { condition: service_started }
+
+  patient-api:
+    <<: *app
+    command: ["python", "-m", "uvicorn", "services.patient_api.main:app", "--host", "0.0.0.0", "--port", "8002"]
+    ports: ["8002:8002"]
+    depends_on:
+      seed: { condition: service_completed_successfully }
+      jaeger: { condition: service_started }
+
+  identity-api:
+    <<: *app
+    command: ["python", "-m", "uvicorn", "services.identity_api.main:app", "--host", "0.0.0.0", "--port", "8004"]
+    ports: ["8004:8004"]
+    depends_on:
+      seed: { condition: service_completed_successfully }
+      jaeger: { condition: service_started }
+
+  # Agent B: security and governance agent (grants access per task, reviews
+  # every task, stops Agent A)
+  security-agent:
+    <<: *app
+    command: ["python", "-m", "uvicorn", "agents.governance.main:app", "--host", "0.0.0.0", "--port", "8003"]
+    ports: ["8003:8003"]
+    depends_on:
+      - identity-api
+
+  frontend:
+    <<: *app
+    command: ["python", "-m", "streamlit", "run", "frontend/app.py", "--server.port", "8501",
+              "--server.address", "0.0.0.0", "--server.headless", "true", "--browser.gatherUsageStats", "false"]
+    ports: ["8501:8501"]
+    depends_on:
+      - doctor-api
+      - patient-api
+      - security-agent
+      - ollama
+
+volumes:
+  appdata:
+  ollama:
